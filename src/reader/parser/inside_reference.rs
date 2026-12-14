@@ -1,11 +1,11 @@
-use super::{PullParser, Result, State};
+use super::{EventResult, PullParser, State};
 use crate::common::{is_name_char, is_name_start_char, is_whitespace_char};
 use crate::reader::error::SyntaxError;
 use crate::reader::lexer::Token;
 use std::char;
 
 impl PullParser {
-    pub fn inside_reference(&mut self, t: Token) -> Option<Result> {
+    pub fn inside_reference(&mut self, t: Token) -> Option<EventResult> {
         match t {
             Token::Character(c) if !self.data.ref_data.is_empty() && is_name_char(c) ||
                              self.data.ref_data.is_empty() && (is_name_start_char(c) || c == '#') => {
@@ -15,31 +15,34 @@ impl PullParser {
 
             // Character(';') is matched when used in DTD mode, where ';' is emitted as a character token inside quoted strings.
             Token::ReferenceEnd | Token::Character(';') => {
-                let name = self.data.take_ref_data();
-                if name.is_empty() {
+                if self.data.ref_data.is_empty() {
                     return Some(self.error(SyntaxError::EmptyEntity));
                 }
 
-                let c = match &*name {
+                let c = match self.data.ref_data.as_str() {
                     "lt"   => Some('<'),
                     "gt"   => Some('>'),
                     "amp"  => Some('&'),
                     "apos" => Some('\''),
                     "quot" => Some('"'),
-                    _ if name.starts_with('#') => match self.numeric_reference_from_str(&name[1..]) {
+                    s if s.starts_with('#') => match self.numeric_reference_from_str(&s[1..]) {
                         Ok(c) => Some(c),
-                        Err(e) => return Some(self.error(e)),
+                        Err(e) => {
+                            self.data.clear_ref_data();
+                            return Some(self.error(e));
+                        },
                     },
                     _ => None,
                 };
                 if let Some(c) = c {
                     self.buf.push(c);
-                } else if let Some(v) = self.config.extra_entities.get(&name) {
+                } else if let Some(v) = self.config.extra_entities.get(&self.data.ref_data) {
                     self.buf.push_str(v);
-                } else if let Some(v) = self.entities.get(&name) {
+                } else if let Some(v) = self.entities.get(&self.data.ref_data) {
                     if self.state_after_reference == State::OutsideTag {
                         // an entity can expand to *elements*, so outside of a tag it needs a full reparse
                         if let Err(e) = self.lexer.reparse(v) {
+                            self.data.clear_ref_data();
                             return Some(Err(e));
                         }
                     } else {
@@ -50,8 +53,11 @@ impl PullParser {
                 } else if self.config.replace_unknown_entity_references {
                     self.buf.push('\u{fffd}');
                 } else {
-                    return Some(self.error(SyntaxError::UnexpectedEntity(name.into())));
+                    let name: Box<str> = self.data.ref_data.as_str().into();
+                    self.data.clear_ref_data();
+                    return Some(self.error(SyntaxError::UnexpectedEntity(name)));
                 }
+                self.data.clear_ref_data();
                 let prev_st = self.state_after_reference;
                 if prev_st == State::OutsideTag && !is_whitespace_char(self.buf.chars().last().unwrap_or('\0')) {
                     self.inside_whitespace = false;

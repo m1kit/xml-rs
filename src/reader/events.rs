@@ -2,9 +2,10 @@
 
 use crate::attribute::OwnedAttribute;
 use crate::common::XmlVersion;
-use crate::name::OwnedName;
+use crate::name::{Name, OwnedName};
 use crate::namespace::Namespace;
 use std::fmt;
+use std::num::NonZeroU32;
 
 /// An element of an XML input stream.
 ///
@@ -266,5 +267,261 @@ impl XmlEvent {
             Self::Doctype { syntax, .. } => Some(crate::writer::events::XmlEvent::Doctype(syntax)),
             Self::EndDocument => None,
         }
+    }
+}
+
+/// Maximum backing string capacity retained by [`EventBuf`] between events,
+/// preventing a single large attribute or text node from pinning memory.
+pub(crate) const MAX_RETAINED_TEXT_CAPACITY: usize = 64 * 1024;
+
+/// Maximum attribute list capacity retained by [`EventBuf`] between events.
+pub(crate) const MAX_RETAINED_ATTRS_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextSpan {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl TextSpan {
+    #[inline]
+    pub(crate) fn try_new(start: usize, end: usize) -> Option<Self> {
+        if start <= end {
+            Some(Self {
+                start: u32::try_from(start).ok()?,
+                end: u32::try_from(end).ok()?,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(self, text: &str) -> &str {
+        &text[self.start as usize..self.end as usize]
+    }
+}
+
+/// Non-empty byte span (`start < end <= u32::MAX`) so `Option<NonEmptySpan>`
+/// uses the `NonZeroU32` niche (8 bytes instead of 24 bytes for `Option<(usize, usize)>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonEmptySpan {
+    start: u32,
+    end: NonZeroU32,
+}
+
+impl NonEmptySpan {
+    #[inline]
+    pub(crate) fn new(start: usize, end: usize) -> Option<Self> {
+        if start < end {
+            Some(Self {
+                start: u32::try_from(start).ok()?,
+                end: NonZeroU32::new(u32::try_from(end).ok()?)?,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(self, text: &str) -> &str {
+        &text[self.start as usize..self.end.get() as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NameSpan {
+    pub(crate) local_name: NonEmptySpan,
+    pub(crate) prefix: Option<NonEmptySpan>,
+    pub(crate) namespace: Option<NonEmptySpan>,
+}
+
+impl NameSpan {
+    #[inline]
+    pub(crate) fn as_name(self, text: &str) -> Name<'_> {
+        Name {
+            local_name: self.local_name.as_str(text),
+            namespace: self.namespace.map(|s| s.as_str(text)),
+            prefix: self.prefix.map(|s| s.as_str(text)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttrSpan {
+    pub(crate) name: NameSpan,
+    pub(crate) value: TextSpan,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) enum EventKind {
+    #[default]
+    Empty,
+    StartDocument {
+        version: XmlVersion,
+        encoding: TextSpan,
+        standalone: Option<bool>,
+    },
+    EndDocument,
+    ProcessingInstruction {
+        name: TextSpan,
+        data: Option<TextSpan>,
+    },
+    StartElement {
+        name: NameSpan,
+    },
+    EndElement {
+        name: NameSpan,
+    },
+    CData(TextSpan),
+    Comment(TextSpan),
+    Characters(TextSpan),
+    Whitespace(TextSpan),
+    Doctype(TextSpan),
+}
+
+/// Internal reusable buffer holding the storage for a single XML event.
+#[derive(Clone, Debug)]
+pub(crate) struct EventBuf {
+    pub(crate) kind: EventKind,
+    pub(crate) text: String,
+    pub(crate) attrs: Vec<AttrSpan>,
+    pub(crate) namespace: Namespace,
+}
+
+impl Default for EventBuf {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            kind: EventKind::Empty,
+            text: String::new(),
+            attrs: Vec::new(),
+            namespace: Namespace::empty(),
+        }
+    }
+}
+
+impl EventBuf {
+    /// Creates an empty reusable event buffer.
+    #[must_use]
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears the stored event while retaining moderate buffer capacities for
+    /// reuse across subsequent events.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.kind = EventKind::Empty;
+        self.text.clear();
+        if self.text.capacity() > MAX_RETAINED_TEXT_CAPACITY {
+            self.text.shrink_to(MAX_RETAINED_TEXT_CAPACITY);
+        }
+        self.attrs.clear();
+        if self.attrs.capacity() > MAX_RETAINED_ATTRS_CAPACITY {
+            self.attrs.shrink_to(MAX_RETAINED_ATTRS_CAPACITY);
+        }
+        if !self.namespace.is_empty() {
+            self.namespace = Namespace::empty();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_str(&mut self, s: &str) -> Option<TextSpan> {
+        let start = self.text.len();
+        self.text.push_str(s);
+        TextSpan::try_new(start, self.text.len())
+    }
+
+    #[inline]
+    pub(crate) fn push_non_empty(&mut self, s: &str) -> Option<NonEmptySpan> {
+        let start = self.text.len();
+        self.text.push_str(s);
+        NonEmptySpan::new(start, self.text.len())
+    }
+
+    #[inline]
+    pub(crate) fn push_display(&mut self, value: impl fmt::Display) -> Option<TextSpan> {
+        use std::fmt::Write as _;
+        let start = self.text.len();
+        let _ = write!(self.text, "{value}");
+        TextSpan::try_new(start, self.text.len())
+    }
+
+    #[inline]
+    pub(crate) fn push_name(&mut self, name: Name<'_>) -> Option<NameSpan> {
+        let local_name = self.push_non_empty(name.local_name)?;
+        let prefix = match name.prefix {
+            Some(p) => Some(self.push_non_empty(p)?),
+            None => None,
+        };
+        let namespace = match name.namespace {
+            Some(n) => Some(self.push_non_empty(n)?),
+            None => None,
+        };
+        Some(NameSpan { local_name, prefix, namespace })
+    }
+
+    #[inline]
+    fn take_span_string(&mut self, span: TextSpan) -> String {
+        if span.start == 0
+            && span.end as usize == self.text.len()
+            && span.end as usize > MAX_RETAINED_TEXT_CAPACITY
+        {
+            std::mem::take(&mut self.text)
+        } else {
+            span.as_str(&self.text).to_owned()
+        }
+    }
+
+    /// Converts the stored event into an owned [`XmlEvent`], moving `namespace`
+    /// (and oversized whole-buffer text) out without cloning while clearing and
+    /// bounding retained capacities.
+    pub(crate) fn take_owned_event(&mut self) -> Option<XmlEvent> {
+        let kind = std::mem::replace(&mut self.kind, EventKind::Empty);
+        let event = match kind {
+            EventKind::Empty => {
+                self.clear();
+                return None;
+            },
+            EventKind::StartDocument { version, encoding, standalone } => XmlEvent::StartDocument {
+                version,
+                encoding: encoding.as_str(&self.text).to_owned(),
+                standalone,
+            },
+            EventKind::EndDocument => XmlEvent::EndDocument,
+            EventKind::ProcessingInstruction { name, data } => XmlEvent::ProcessingInstruction {
+                name: name.as_str(&self.text).to_owned(),
+                data: data.map(|s| s.as_str(&self.text).to_owned()),
+            },
+            EventKind::StartElement { name } => {
+                let mut attributes = Vec::with_capacity(self.attrs.len());
+                for attr in &self.attrs {
+                    attributes.push(OwnedAttribute {
+                        name: attr.name.as_name(&self.text).to_owned(),
+                        value: attr.value.as_str(&self.text).to_owned(),
+                    });
+                }
+                let namespace = std::mem::replace(&mut self.namespace, Namespace::empty());
+                XmlEvent::StartElement {
+                    name: name.as_name(&self.text).to_owned(),
+                    attributes,
+                    namespace,
+                }
+            },
+            EventKind::EndElement { name } => XmlEvent::EndElement {
+                name: name.as_name(&self.text).to_owned(),
+            },
+            EventKind::CData(span) => XmlEvent::CData(self.take_span_string(span)),
+            EventKind::Comment(span) => XmlEvent::Comment(self.take_span_string(span)),
+            EventKind::Characters(span) => XmlEvent::Characters(self.take_span_string(span)),
+            EventKind::Whitespace(span) => XmlEvent::Whitespace(self.take_span_string(span)),
+            EventKind::Doctype(span) => XmlEvent::Doctype {
+                syntax: self.take_span_string(span),
+            },
+        };
+        self.clear();
+        Some(event)
     }
 }

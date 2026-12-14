@@ -1,17 +1,17 @@
 use crate::common::{is_whitespace_char, XmlVersion};
 use crate::reader::error::SyntaxError;
-use crate::reader::events::XmlEvent;
+use crate::reader::events::EventKind;
 use crate::reader::lexer::Token;
 use crate::util::Encoding;
 
 use super::{
-    DeclarationSubstate, Encountered, PullParser, QualifiedNameTarget, Result, State,
+    DeclarationSubstate, Encountered, EventResult, PullParser, QualifiedNameTarget, State,
     DEFAULT_VERSION,
 };
 
 impl PullParser {
     #[inline(never)]
-    fn emit_start_document(&mut self) -> Option<Result> {
+    fn emit_start_document(&mut self) -> Option<EventResult> {
         debug_assert!(self.encountered == Encountered::None);
         self.encountered = Encountered::Declaration;
 
@@ -38,15 +38,23 @@ impl PullParser {
         }
 
         let current_encoding = self.lexer.encoding();
-        self.into_state_emit(State::OutsideTag, Ok(XmlEvent::StartDocument {
+        let encoding_span = match encoding.as_deref() {
+            Some(enc) => self.event_buf.push_str(enc),
+            None => self.event_buf.push_display(current_encoding),
+        };
+        let Some(encoding_span) = encoding_span else {
+            return Some(self.error(SyntaxError::ExceededConfiguredLimit));
+        };
+        self.event_buf.kind = EventKind::StartDocument {
             version: version.unwrap_or(DEFAULT_VERSION),
-            encoding: encoding.unwrap_or_else(move || current_encoding.to_string()),
-            standalone
-        }))
+            encoding: encoding_span,
+            standalone,
+        };
+        self.into_state_emit(State::OutsideTag, Ok(()))
     }
 
     // TODO: remove redundancy via macros or extra methods
-    pub fn inside_declaration(&mut self, t: Token, s: DeclarationSubstate) -> Option<Result> {
+    pub fn inside_declaration(&mut self, t: Token, s: DeclarationSubstate) -> Option<EventResult> {
         match s {
             DeclarationSubstate::BeforeVersion => match t {
                 Token::Character('v') => {
@@ -56,9 +64,9 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
             },
 
-            DeclarationSubstate::InsideVersion => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, name| {
-                match &*name.local_name {
-                    "ersion" if name.namespace.is_none() =>
+            DeclarationSubstate::InsideVersion => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, local, prefix| {
+                match local.as_str(&this.qualified_name_buf) {
+                    "ersion" if prefix.is_none() =>
                         this.into_state_continue(State::InsideDeclaration(
                             if token == Token::EqualsSign {
                                 DeclarationSubstate::InsideVersionValue
@@ -66,7 +74,7 @@ impl PullParser {
                                 DeclarationSubstate::AfterVersion
                             }
                         )),
-                    _ => Some(this.error(SyntaxError::UnexpectedNameInsideXml(name.to_string().into()))),
+                    _ => Some(this.error(SyntaxError::UnexpectedNameInsideXml(this.qualified_name_buf.as_str().into()))),
                 }
             }),
 
@@ -78,8 +86,9 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
             },
 
-            DeclarationSubstate::InsideVersionValue => self.read_attribute_value(t, |this, value| {
-                this.data.version = match &*value {
+            DeclarationSubstate::InsideVersionValue => self.read_attribute_value(t, |this, value_span| {
+                let value = value_span.as_str(&this.buf);
+                this.data.version = match value {
                     "1.0" => Some(XmlVersion::Version10),
                     "1.1" => Some(XmlVersion::Version11),
                     // https://www.w3.org/TR/REC-xml/#sec-prolog-dtd
@@ -96,9 +105,12 @@ impl PullParser {
                     _ => None,
                 };
                 if this.data.version.is_some() {
+                    this.buf.truncate(value_span.start as usize);
                     this.into_state_continue(State::InsideDeclaration(DeclarationSubstate::AfterVersionValue))
                 } else {
-                    Some(this.error(SyntaxError::UnexpectedXmlVersion(value.into())))
+                    let v: Box<str> = value.into();
+                    this.buf.truncate(value_span.start as usize);
+                    Some(this.error(SyntaxError::UnexpectedXmlVersion(v)))
                 }
             }),
 
@@ -118,13 +130,13 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
             },
 
-            DeclarationSubstate::InsideEncoding => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, name| {
-                match &*name.local_name {
-                    "ncoding" if name.namespace.is_none() =>
+            DeclarationSubstate::InsideEncoding => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, local, prefix| {
+                match local.as_str(&this.qualified_name_buf) {
+                    "ncoding" if prefix.is_none() =>
                         this.into_state_continue(State::InsideDeclaration(
                             if token == Token::EqualsSign { DeclarationSubstate::InsideEncodingValue } else { DeclarationSubstate::AfterEncoding }
                         )),
-                    _ => Some(this.error(SyntaxError::UnexpectedName(name.to_string().into())))
+                    _ => Some(this.error(SyntaxError::UnexpectedName(this.qualified_name_buf.as_str().into())))
                 }
             }),
 
@@ -136,8 +148,9 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
             },
 
-            DeclarationSubstate::InsideEncodingValue => self.read_attribute_value(t, |this, value| {
-                this.data.encoding = Some(value);
+            DeclarationSubstate::InsideEncodingValue => self.read_attribute_value(t, |this, value_span| {
+                this.data.encoding = Some(value_span.as_str(&this.buf).to_owned());
+                this.buf.truncate(value_span.start as usize);
                 this.into_state_continue(State::InsideDeclaration(DeclarationSubstate::AfterEncodingValue))
             }),
 
@@ -158,9 +171,9 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
             },
 
-            DeclarationSubstate::InsideStandaloneDecl => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, name| {
-                match &*name.local_name {
-                    "tandalone" if name.namespace.is_none() =>
+            DeclarationSubstate::InsideStandaloneDecl => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, local, prefix| {
+                match local.as_str(&this.qualified_name_buf) {
+                    "tandalone" if prefix.is_none() =>
                         this.into_state_continue(State::InsideDeclaration(
                             if token == Token::EqualsSign {
                                 DeclarationSubstate::InsideStandaloneDeclValue
@@ -168,7 +181,7 @@ impl PullParser {
                                 DeclarationSubstate::AfterStandaloneDecl
                             }
                         )),
-                    _ => Some(this.error(SyntaxError::UnexpectedName(name.to_string().into()))),
+                    _ => Some(this.error(SyntaxError::UnexpectedName(this.qualified_name_buf.as_str().into()))),
                 }
             }),
 
@@ -180,17 +193,21 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
             },
 
-            DeclarationSubstate::InsideStandaloneDeclValue => self.read_attribute_value(t, |this, value| {
-                let standalone = match &*value {
+            DeclarationSubstate::InsideStandaloneDeclValue => self.read_attribute_value(t, |this, value_span| {
+                let value = value_span.as_str(&this.buf);
+                let standalone = match value {
                     "yes" => Some(true),
                     "no"  => Some(false),
                     _     => None
                 };
                 if standalone.is_some() {
+                    this.buf.truncate(value_span.start as usize);
                     this.data.standalone = standalone;
                     this.into_state_continue(State::InsideDeclaration(DeclarationSubstate::AfterStandaloneDeclValue))
                 } else {
-                    Some(this.error(SyntaxError::InvalidStandaloneDeclaration(value.into())))
+                    let v: Box<str> = value.into();
+                    this.buf.truncate(value_span.start as usize);
+                    Some(this.error(SyntaxError::InvalidStandaloneDeclaration(v)))
                 }
             }),
 

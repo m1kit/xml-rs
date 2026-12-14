@@ -1,13 +1,13 @@
 use crate::common::{is_name_char, is_name_start_char, is_whitespace_char};
 use crate::reader::error::SyntaxError;
 
-use crate::reader::events::XmlEvent;
+use crate::reader::events::{EventKind, TextSpan};
 use crate::reader::lexer::Token;
 
-use super::{DeclarationSubstate, DoctypeSubstate, Encountered, ProcessingInstructionSubstate, PullParser, Result, State};
+use super::{DeclarationSubstate, DoctypeSubstate, Encountered, EventResult, ProcessingInstructionSubstate, PullParser, State};
 
 impl PullParser {
-    pub fn inside_processing_instruction(&mut self, t: Token, s: ProcessingInstructionSubstate) -> Option<Result> {
+    pub fn inside_processing_instruction(&mut self, t: Token, s: ProcessingInstructionSubstate) -> Option<EventResult> {
         match s {
             ProcessingInstructionSubstate::PIReadingName => match t {
                 Token::Character(c) if self.buf.is_empty() && is_name_start_char(c) ||
@@ -21,65 +21,63 @@ impl PullParser {
 
                 Token::ProcessingInstructionEnd => {
                     // self.buf contains PI name
-                    let name = self.take_buf();
-
                     // Don't need to check for declaration because it has mandatory attributes
                     // but there is none
-                    match &*name {
+                    match self.buf.as_str() {
                         // Name is empty, it is an error
                         "" => Some(self.error(SyntaxError::ProcessingInstructionWithoutName)),
 
                         // Found <?xml-like PI not at the beginning of a document,
                         // it is an error - see section 2.6 of XML 1.1 spec
                         n if "xml".eq_ignore_ascii_case(n) => {
-                            Some(self.error(SyntaxError::InvalidXmlProcessingInstruction(name.into())))
+                            let name = self.take_buf_boxed();
+                            Some(self.error(SyntaxError::InvalidXmlProcessingInstruction(name)))
                         },
 
                         // All is ok, emitting event
                         _ => {
                             if matches!(self.st, State::InsideDoctype(_)) {
                                 // PIs are allowed inside DOCTYPE internal subset, but we currently ignore them
+                                self.buf.clear();
                                 return self.into_state_continue(State::InsideDoctype(DoctypeSubstate::InternalSubset));
                             }
 
-                            debug_assert!(self.next_event.is_none(), "{:?}", self.next_event);
+                            debug_assert!(self.pending_pi_name.is_none());
                             // can't have a PI before `<?xml`
                             let event1 = self.set_encountered(Encountered::Declaration);
-                            let event2 = Some(Ok(XmlEvent::ProcessingInstruction { name, data: None }));
-                            // emitting two events at once is cumbersome
-                            let event1 = if event1.is_some() {
-                                self.next_event = event2;
-                                event1
+                            if event1.is_some() {
+                                self.pending_pi_name = Some(self.take_buf());
+                                self.into_state(State::OutsideTag, event1)
                             } else {
-                                event2
-                            };
-                            self.into_state(State::OutsideTag, event1)
+                                let event = self.emit_buf(|name| EventKind::ProcessingInstruction { name, data: None });
+                                self.into_state(State::OutsideTag, event)
+                            }
                         },
                     }
                 },
 
                 Token::Character(c) if is_whitespace_char(c) => {
                     // self.buf contains PI name
-                    let name = self.take_buf();
-
-                    match &*name {
+                    match self.buf.as_str() {
                         // Name is empty, it is an error
                         "" => Some(self.error(SyntaxError::ProcessingInstructionWithoutName)),
 
                         // We have not ever encountered an element and have not parsed XML declaration
                         "xml" if self.encountered == Encountered::None => {
+                            self.buf.clear();
                             self.into_state_continue(State::InsideDeclaration(DeclarationSubstate::BeforeVersion))
                         },
 
                         // Found <?xml-like PI after the beginning of a document,
                         // it is an error - see section 2.6 of XML 1.1 spec
                         n if "xml".eq_ignore_ascii_case(n) => {
-                            Some(self.error(SyntaxError::InvalidXmlProcessingInstruction(name.into())))
+                            let name = self.take_buf_boxed();
+                            Some(self.error(SyntaxError::InvalidXmlProcessingInstruction(name)))
                         },
 
                         // All is ok, starting parsing PI data
                         _ => {
-                            self.data.name = name;
+                            self.data.name = self.take_buf();
                             if matches!(self.st, State::InsideDoctype(_)) {
                                 // PIs are allowed inside DOCTYPE internal subset, but we currently ignore them
                                 return self.into_state_continue(State::InsideDoctype(DoctypeSubstate::PI(ProcessingInstructionSubstate::PIReadingData)));
@@ -100,15 +98,20 @@ impl PullParser {
             ProcessingInstructionSubstate::PIReadingData => match t {
                 Token::ProcessingInstructionEnd => {
                     let name = self.data.take_name();
-                    let data = self.take_buf();
                     if matches!(self.st, State::InsideDoctype(_)) {
                         // PIs are allowed inside DOCTYPE internal subset, but we currently ignore them
+                        self.buf.clear();
                         return self.into_state_continue(State::InsideDoctype(DoctypeSubstate::InternalSubset));
                     }
-                    self.into_state_emit(
-                        State::OutsideTag,
-                        Ok(XmlEvent::ProcessingInstruction { name, data: Some(data) }),
-                    )
+                    let Some(data) = TextSpan::try_new(0, self.buf.len()) else {
+                        return Some(self.error(SyntaxError::ExceededConfiguredLimit));
+                    };
+                    std::mem::swap(&mut self.buf, &mut self.event_buf.text);
+                    let Some(name) = self.event_buf.push_str(&name) else {
+                        return Some(self.error(SyntaxError::ExceededConfiguredLimit));
+                    };
+                    self.event_buf.kind = EventKind::ProcessingInstruction { name, data: Some(data) };
+                    self.into_state_emit(State::OutsideTag, Ok(()))
                 },
 
                 Token::Character(c) if !self.is_valid_xml_char(c) => {

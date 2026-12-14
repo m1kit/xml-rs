@@ -1,23 +1,26 @@
-use crate::attribute::OwnedAttribute;
 use crate::common::{is_name_start_char, is_whitespace_char, Position};
 use crate::namespace;
 use crate::reader::error::SyntaxError;
+use crate::reader::events::AttrSpan;
 
 use crate::reader::lexer::Token;
 
-use super::{OpeningTagSubstate, PullParser, QualifiedNameTarget, Result, State};
+use super::{EventResult, OpeningTagSubstate, PullParser, QualifiedNameTarget, State};
 
 impl PullParser {
-    pub fn inside_opening_tag(&mut self, t: Token, s: OpeningTagSubstate) -> Option<Result> {
+    pub fn inside_opening_tag(&mut self, t: Token, s: OpeningTagSubstate) -> Option<EventResult> {
         let max_attrs = self.config.max_attributes;
         match s {
-            OpeningTagSubstate::InsideName => self.read_qualified_name(t, QualifiedNameTarget::OpeningTag, |this, token, name| {
-                match name.prefix_ref() {
+            OpeningTagSubstate::InsideName => self.read_qualified_name(t, QualifiedNameTarget::OpeningTag, |this, token, local, prefix| {
+                match prefix.map(|p| p.as_str(&this.qualified_name_buf)) {
                     Some(prefix) if prefix == namespace::NS_XML_PREFIX ||
                                     prefix == namespace::NS_XMLNS_PREFIX =>
                         Some(this.error(SyntaxError::InvalidNamePrefix(prefix.into()))),
                     _ => {
-                        this.data.element_name = Some(name.clone());
+                        let Some(name) = this.push_qualified_name_to_buf(local, prefix) else {
+                            return Some(this.error(SyntaxError::ExceededConfiguredLimit));
+                        };
+                        this.data.element_name = Some(name);
                         match token {
                             Token::TagEnd => this.emit_start_element(false),
                             Token::EmptyTagEnd => this.emit_start_element(true),
@@ -46,7 +49,11 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInOpeningTag(t))),
             },
 
-            OpeningTagSubstate::InsideAttributeName => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, name| {
+            OpeningTagSubstate::InsideAttributeName => self.read_qualified_name(t, QualifiedNameTarget::Attribute, |this, token, local, prefix| {
+                this.data.attr_buf_start = this.buf.len();
+                let Some(name) = this.push_qualified_name_to_buf(local, prefix) else {
+                    return Some(this.error(SyntaxError::ExceededConfiguredLimit));
+                };
                 this.data.attr_name = Some(name);
                 match token {
                     Token::EqualsSign => this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::InsideAttributeValue)),
@@ -63,46 +70,57 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInOpeningTag(t))),
             },
 
-            OpeningTagSubstate::InsideAttributeValue => self.read_attribute_value(t, |this, value| {
+            OpeningTagSubstate::InsideAttributeValue => self.read_attribute_value(t, |this, value_span| {
                 let name = this.data.take_attr_name()?;  // will always succeed here
                 let pos = this.data.take_attr_pos();
-                match name.prefix_ref() {
+                match name.prefix.map(|p| p.as_str(&this.buf)) {
                     // declaring a new prefix; it is sufficient to check prefix only
                     // because "xmlns" prefix is reserved
                     Some(namespace::NS_XMLNS_PREFIX) => {
-                        let ln = &*name.local_name;
+                        let ln = name.local_name.as_str(&this.buf);
+                        let value = value_span.as_str(&this.buf);
                         if ln == namespace::NS_XMLNS_PREFIX {
                             Some(this.error(SyntaxError::CannotRedefineXmlnsPrefix))
-                        } else if ln == namespace::NS_XML_PREFIX && &*value != namespace::NS_XML_URI {
+                        } else if ln == namespace::NS_XML_PREFIX && value != namespace::NS_XML_URI {
                             Some(this.error(SyntaxError::CannotRedefineXmlPrefix))
                         } else if value.is_empty() {
-                            Some(this.error(SyntaxError::CannotUndefinePrefix(ln.into())))
+                            let ln_box: Box<str> = ln.into();
+                            Some(this.error(SyntaxError::CannotUndefinePrefix(ln_box)))
                         } else {
-                            this.nst.put(name.local_name.clone(), value);
+                            let ln_owned = ln.to_owned();
+                            let val_owned = value.to_owned();
+                            this.buf.truncate(this.data.attr_buf_start);
+                            this.nst.put(ln_owned, val_owned);
                             this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::AfterAttributeValue))
                         }
                     },
 
                     // declaring default namespace
-                    None if &*name.local_name == namespace::NS_XMLNS_PREFIX =>
-                        match &*value {
-                            namespace::NS_XMLNS_PREFIX | namespace::NS_XML_PREFIX | namespace::NS_XML_URI | namespace::NS_XMLNS_URI =>
-                                Some(this.error(SyntaxError::InvalidDefaultNamespace(value.into()))),
+                    None if name.local_name.as_str(&this.buf) == namespace::NS_XMLNS_PREFIX => {
+                        let value = value_span.as_str(&this.buf);
+                        match value {
+                            namespace::NS_XMLNS_PREFIX | namespace::NS_XML_PREFIX | namespace::NS_XML_URI | namespace::NS_XMLNS_URI => {
+                                let val_box: Box<str> = value.into();
+                                Some(this.error(SyntaxError::InvalidDefaultNamespace(val_box)))
+                            },
                             _ => {
-                                this.nst.put(namespace::NS_NO_PREFIX, value.clone());
+                                let val_owned = value.to_owned();
+                                this.buf.truncate(this.data.attr_buf_start);
+                                this.nst.put(namespace::NS_NO_PREFIX, val_owned);
                                 this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::AfterAttributeValue))
                             }
-                        },
+                        }
+                    },
 
                     // regular attribute
                     _ => {
-                        if this.data.attributes.len() >= max_attrs {
+                        if this.data.attrs.len() >= max_attrs {
                             return Some(this.error(SyntaxError::ExceededConfiguredLimit));
                         }
                         if let Some(pos) = pos {
                             this.data.attribute_positions.push(pos);
                         }
-                        this.data.attributes.push(OwnedAttribute { name, value });
+                        this.data.attrs.push(AttrSpan { name, value: value_span });
                         this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::AfterAttributeValue))
                     },
                 }

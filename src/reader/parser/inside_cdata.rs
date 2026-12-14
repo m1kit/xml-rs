@@ -1,12 +1,12 @@
 use crate::common::is_whitespace_char;
 use crate::reader::error::SyntaxError;
-use crate::reader::events::XmlEvent;
+use crate::reader::events::EventKind;
 use crate::reader::lexer::Token;
 
-use super::{PullParser, Result, State};
+use super::{EventResult, PullParser, State};
 
 impl PullParser {
-    pub fn inside_cdata(&mut self, t: Token) -> Option<Result> {
+    pub fn inside_cdata(&mut self, t: Token) -> Option<EventResult> {
         match t {
             Token::CDataEnd => {
                 let event = if self.config.cdata_to_characters {
@@ -16,8 +16,7 @@ impl PullParser {
                     }
                     None
                 } else {
-                    let data = self.take_buf();
-                    Some(Ok(XmlEvent::CData(data)))
+                    self.emit_buf(EventKind::CData)
                 };
                 self.into_state(State::OutsideTag, event)
             },

@@ -1,15 +1,15 @@
 use crate::common::is_whitespace_char;
 use crate::reader::error::SyntaxError;
-use crate::reader::events::XmlEvent;
+use crate::reader::events::{EventKind, TextSpan};
 use crate::reader::lexer::Token;
 
 use super::{
-    ClosingTagSubstate, DoctypeSubstate, Encountered, OpeningTagSubstate,
-    ProcessingInstructionSubstate, PullParser, Result, State,
+    ClosingTagSubstate, DoctypeSubstate, Encountered, EventResult, OpeningTagSubstate,
+    ProcessingInstructionSubstate, PullParser, State,
 };
 
 impl PullParser {
-    pub fn outside_tag(&mut self, t: Token) -> Option<Result> {
+    pub fn outside_tag(&mut self, t: Token) -> Option<EventResult> {
         match t {
             Token::Character(c) => {
                 if is_whitespace_char(c) {
@@ -90,18 +90,25 @@ impl PullParser {
                 // Encountered some markup event, flush the buffer as characters
                 // or a whitespace
                 let mut next_event = if self.buf_has_data() {
-                    let buf = self.take_buf();
                     if self.inside_whitespace && self.config.trim_whitespace {
                         // there will be no event emitted for this, but start of buffering has pushed a pos
+                        self.buf.clear();
                         self.next_pos();
                         None
                     } else if self.inside_whitespace && !self.config.whitespace_to_characters {
-                        debug_assert!(buf.chars().all(|ch| ch.is_whitespace()), "ws={buf:?}");
-                        Some(Ok(XmlEvent::Whitespace(buf)))
+                        debug_assert!(self.buf.chars().all(|ch| ch.is_whitespace()), "ws={:?}", self.buf);
+                        self.emit_buf(EventKind::Whitespace)
                     } else if self.config.trim_whitespace {
-                        Some(Ok(XmlEvent::Characters(buf.trim_matches(is_whitespace_char).into())))
+                        let leading = self.buf.len() - self.buf.trim_start_matches(is_whitespace_char).len();
+                        let trimmed_len = self.buf[leading..].trim_end_matches(is_whitespace_char).len();
+                        let Some(span) = TextSpan::try_new(leading, leading + trimmed_len) else {
+                            return Some(self.error(SyntaxError::ExceededConfiguredLimit));
+                        };
+                        std::mem::swap(&mut self.buf, &mut self.event_buf.text);
+                        self.event_buf.kind = EventKind::Characters(span);
+                        Some(Ok(()))
                     } else {
-                        Some(Ok(XmlEvent::Characters(buf)))
+                        self.emit_buf(EventKind::Characters)
                     }
                 } else { None };
                 self.inside_whitespace = true;  // Reset inside_whitespace flag
@@ -157,7 +164,7 @@ impl PullParser {
         }
     }
 
-    pub fn document_start(&mut self, t: Token) -> Option<Result> {
+    pub fn document_start(&mut self, t: Token) -> Option<EventResult> {
         debug_assert!(self.encountered < Encountered::Declaration);
 
         match t {

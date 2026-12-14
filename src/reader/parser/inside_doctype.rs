@@ -4,13 +4,13 @@ use crate::attribute::OwnedAttribute;
 use crate::common::{is_name_char, is_name_start_char, is_pubid_char, is_whitespace_char};
 use crate::name::OwnedName;
 use crate::reader::error::SyntaxError;
+use crate::reader::events::EventKind;
 use crate::reader::lexer::Token;
-use crate::reader::XmlEvent;
 
-use super::{DoctypeSubstate, ProcessingInstructionSubstate, PullParser, QuoteToken, Result, State};
+use super::{DoctypeSubstate, EventResult, ProcessingInstructionSubstate, PullParser, QuoteToken, State};
 
 impl PullParser {
-    pub fn inside_doctype(&mut self, t: Token, substate: DoctypeSubstate) -> Option<Result> {
+    pub fn inside_doctype(&mut self, t: Token, substate: DoctypeSubstate) -> Option<EventResult> {
         if let Some(ref mut doctype) = self.data.doctype {
             write!(doctype, "{t}").ok()?;
             if doctype.len() > self.config.max_data_length {
@@ -30,10 +30,11 @@ impl PullParser {
             DoctypeSubstate::DoctypeName => match t {
                 Token::TagEnd => {
                     self.data.doctype_name = Some(self.take_buf_boxed());
-                    let event = XmlEvent::Doctype {
-                        syntax: self.data.doctype.clone().unwrap_or_default(),
+                    let Some(span) = self.event_buf.push_str(self.data.doctype.as_deref().unwrap_or_default()) else {
+                        return Some(self.error(SyntaxError::ExceededConfiguredLimit));
                     };
-                    self.into_state_emit(State::OutsideTag, Ok(event))
+                    self.event_buf.kind = EventKind::Doctype(span);
+                    self.into_state_emit(State::OutsideTag, Ok(()))
                 },
                 Token::Character(c) if is_whitespace_char(c) => {
                     self.data.doctype_name = Some(self.take_buf_boxed());
@@ -136,10 +137,11 @@ impl PullParser {
             },
             DoctypeSubstate::Outside => match t {
                 Token::TagEnd => {
-                    let event = XmlEvent::Doctype {
-                        syntax: self.data.doctype.clone().unwrap_or_default(),
+                    let Some(span) = self.event_buf.push_str(self.data.doctype.as_deref().unwrap_or_default()) else {
+                        return Some(self.error(SyntaxError::ExceededConfiguredLimit));
                     };
-                    self.into_state_emit(State::OutsideTag, Ok(event))
+                    self.event_buf.kind = EventKind::Doctype(span);
+                    self.into_state_emit(State::OutsideTag, Ok(()))
                 }
                 Token::CDataEnd | Token::CDataStart => {
                     Some(self.error(SyntaxError::UnexpectedToken(t)))
