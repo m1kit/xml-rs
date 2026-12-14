@@ -12,7 +12,7 @@ use crate::namespace::Namespace;
 
 pub use config::ParserConfig;
 pub use error::{Error, ErrorKind, ImmutableEntitiesError};
-pub use events::{DoctypeRef, XmlEvent};
+pub use events::{AttributesIter, AttributesRef, DoctypeRef, EventBuf, XmlEvent, XmlEventRef};
 
 // back compat
 #[doc(hidden)]
@@ -62,6 +62,40 @@ impl<R: Read> EventReader<R> {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<XmlEvent> {
         self.parser.next(&mut self.source)
+    }
+
+    /// Pulls the next XML event from the stream into `buf`, reusing its storage
+    /// to avoid per-event heap allocations.
+    ///
+    /// On success, the event is stored in `buf` and returned as a borrowed
+    /// [`XmlEventRef`]. Subsequent calls overwrite `buf`. Because the returned
+    /// event borrows from `buf` rather than `self`, methods such as
+    /// [`EventReader::declared_namespaces`] and [`Position::position`] remain
+    /// callable while inspecting the event.
+    ///
+    /// ```rust
+    /// use xml::reader::{EventBuf, EventReader, XmlEventRef};
+    ///
+    /// let mut reader = EventReader::new(r#"<root xmlns:p="urn:p" a="1">hi</root>"#.as_bytes());
+    /// let mut buf = EventBuf::new();
+    /// let mut seen = Vec::new();
+    /// loop {
+    ///     match reader.next_into(&mut buf).unwrap() {
+    ///         XmlEventRef::StartElement { name, attributes, .. } => {
+    ///             assert!(reader.declared_namespaces().is_some());
+    ///             seen.push(format!("{}:{}", name.local_name, attributes.len()));
+    ///         },
+    ///         XmlEventRef::Characters(text) => seen.push(text.to_owned()),
+    ///         XmlEventRef::EndDocument => break,
+    ///         _ => {},
+    ///     }
+    /// }
+    /// assert_eq!(seen, ["root:1", "hi"]);
+    /// ```
+    #[inline]
+    pub fn next_into<'a>(&mut self, buf: &'a mut EventBuf) -> Result<XmlEventRef<'a>> {
+        self.parser.next_into(&mut self.source, buf)?;
+        Ok(buf.as_event().expect("next_into populates EventBuf on Ok"))
     }
 
     /// Skips all XML events until the next end tag at the current level.

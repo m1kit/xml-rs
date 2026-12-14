@@ -1,6 +1,6 @@
 //! Contains `XmlEvent` datatype, instances of which are emitted by the parser.
 
-use crate::attribute::OwnedAttribute;
+use crate::attribute::{Attribute, OwnedAttribute};
 use crate::common::XmlVersion;
 use crate::name::{Name, OwnedName};
 use crate::namespace::Namespace;
@@ -380,9 +380,14 @@ pub(crate) enum EventKind {
     Doctype(TextSpan),
 }
 
-/// Internal reusable buffer holding the storage for a single XML event.
+/// Reusable buffer holding the storage for a single borrowed XML event.
+///
+/// Passing the same `EventBuf` to repeated calls to
+/// [`EventReader::next_into`](crate::reader::EventReader::next_into) reuses its
+/// internal string and attribute storage across events, avoiding per-event heap
+/// allocations.
 #[derive(Clone, Debug)]
-pub(crate) struct EventBuf {
+pub struct EventBuf {
     pub(crate) kind: EventKind,
     pub(crate) text: String,
     pub(crate) attrs: Vec<AttrSpan>,
@@ -405,14 +410,14 @@ impl EventBuf {
     /// Creates an empty reusable event buffer.
     #[must_use]
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Clears the stored event while retaining moderate buffer capacities for
     /// reuse across subsequent events.
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.kind = EventKind::Empty;
         self.text.clear();
         if self.text.capacity() > MAX_RETAINED_TEXT_CAPACITY {
@@ -424,6 +429,44 @@ impl EventBuf {
         }
         if !self.namespace.is_empty() {
             self.namespace = Namespace::empty();
+        }
+    }
+
+    /// Returns a borrowed view of the event currently stored in this buffer.
+    #[must_use]
+    #[inline]
+    pub fn as_event(&self) -> Option<XmlEventRef<'_>> {
+        match self.kind {
+            EventKind::Empty => None,
+            EventKind::StartDocument { version, encoding, standalone } => {
+                Some(XmlEventRef::StartDocument {
+                    version,
+                    encoding: encoding.as_str(&self.text),
+                    standalone,
+                })
+            },
+            EventKind::EndDocument => Some(XmlEventRef::EndDocument),
+            EventKind::ProcessingInstruction { name, data } => {
+                Some(XmlEventRef::ProcessingInstruction {
+                    name: name.as_str(&self.text),
+                    data: data.map(|s| s.as_str(&self.text)),
+                })
+            },
+            EventKind::StartElement { name } => Some(XmlEventRef::StartElement {
+                name: name.as_name(&self.text),
+                attributes: AttributesRef { text: &self.text, attrs: &self.attrs },
+                namespace: &self.namespace,
+            }),
+            EventKind::EndElement { name } => Some(XmlEventRef::EndElement {
+                name: name.as_name(&self.text),
+            }),
+            EventKind::CData(span) => Some(XmlEventRef::CData(span.as_str(&self.text))),
+            EventKind::Comment(span) => Some(XmlEventRef::Comment(span.as_str(&self.text))),
+            EventKind::Characters(span) => Some(XmlEventRef::Characters(span.as_str(&self.text))),
+            EventKind::Whitespace(span) => Some(XmlEventRef::Whitespace(span.as_str(&self.text))),
+            EventKind::Doctype(span) => Some(XmlEventRef::Doctype {
+                syntax: span.as_str(&self.text),
+            }),
         }
     }
 
@@ -523,5 +566,200 @@ impl EventBuf {
         };
         self.clear();
         Some(event)
+    }
+}
+
+/// Borrowed list of attributes belonging to a [`XmlEventRef::StartElement`].
+#[derive(Clone, Copy)]
+pub struct AttributesRef<'a> {
+    text: &'a str,
+    attrs: &'a [AttrSpan],
+}
+
+impl<'a> AttributesRef<'a> {
+    /// Returns the number of attributes.
+    #[must_use]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.attrs.len()
+    }
+
+    /// Returns `true` if there are no attributes.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.attrs.is_empty()
+    }
+
+    /// Returns an iterator over the borrowed [`Attribute`] values.
+    #[must_use]
+    #[inline]
+    pub fn iter(&self) -> AttributesIter<'a> {
+        AttributesIter {
+            text: self.text,
+            attrs: self.attrs.iter(),
+        }
+    }
+}
+
+impl PartialEq for AttributesRef<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.attrs.len() == other.attrs.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for AttributesRef<'_> {}
+
+impl fmt::Debug for AttributesRef<'_> {
+    #[cold]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> IntoIterator for AttributesRef<'a> {
+    type Item = Attribute<'a>;
+    type IntoIter = AttributesIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &AttributesRef<'a> {
+    type Item = Attribute<'a>;
+    type IntoIter = AttributesIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over borrowed [`Attribute`] values stored in an [`EventBuf`].
+#[derive(Clone)]
+pub struct AttributesIter<'a> {
+    text: &'a str,
+    attrs: std::slice::Iter<'a, AttrSpan>,
+}
+
+impl fmt::Debug for AttributesIter<'_> {
+    #[cold]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<'a> Iterator for AttributesIter<'a> {
+    type Item = Attribute<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.attrs.next().map(|span| Attribute {
+            name: span.name.as_name(self.text),
+            value: span.value.as_str(self.text),
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.attrs.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for AttributesIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.attrs.next_back().map(|span| Attribute {
+            name: span.name.as_name(self.text),
+            value: span.value.as_str(self.text),
+        })
+    }
+}
+
+impl ExactSizeIterator for AttributesIter<'_> {}
+
+impl std::iter::FusedIterator for AttributesIter<'_> {}
+
+/// A borrowed view of an XML event backed by an [`EventBuf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum XmlEventRef<'a> {
+    /// Corresponds to [`XmlEvent::StartDocument`].
+    StartDocument {
+        /// XML version.
+        version: XmlVersion,
+        /// XML document encoding.
+        encoding: &'a str,
+        /// XML standalone declaration.
+        standalone: Option<bool>,
+    },
+    /// Corresponds to [`XmlEvent::EndDocument`].
+    EndDocument,
+    /// Corresponds to [`XmlEvent::ProcessingInstruction`].
+    ProcessingInstruction {
+        /// Processing instruction target.
+        name: &'a str,
+        /// Processing instruction content.
+        data: Option<&'a str>,
+    },
+    /// Corresponds to [`XmlEvent::StartElement`].
+    StartElement {
+        /// Qualified name of the element.
+        name: Name<'a>,
+        /// Attributes associated with the element.
+        attributes: AttributesRef<'a>,
+        /// Namespace mappings in scope.
+        namespace: &'a Namespace,
+    },
+    /// Corresponds to [`XmlEvent::EndElement`].
+    EndElement {
+        /// Qualified name of the element.
+        name: Name<'a>,
+    },
+    /// Corresponds to [`XmlEvent::CData`].
+    CData(&'a str),
+    /// Corresponds to [`XmlEvent::Comment`].
+    Comment(&'a str),
+    /// Corresponds to [`XmlEvent::Characters`].
+    Characters(&'a str),
+    /// Corresponds to [`XmlEvent::Whitespace`].
+    Whitespace(&'a str),
+    /// Corresponds to [`XmlEvent::Doctype`].
+    Doctype {
+        /// Everything including `<` and `>`.
+        syntax: &'a str,
+    },
+}
+
+impl XmlEventRef<'_> {
+    /// Converts this borrowed event into an owned [`XmlEvent`].
+    #[must_use]
+    pub fn to_owned(&self) -> XmlEvent {
+        match *self {
+            Self::StartDocument { version, encoding, standalone } => XmlEvent::StartDocument {
+                version,
+                encoding: encoding.to_owned(),
+                standalone,
+            },
+            Self::EndDocument => XmlEvent::EndDocument,
+            Self::ProcessingInstruction { name, data } => XmlEvent::ProcessingInstruction {
+                name: name.to_owned(),
+                data: data.map(str::to_owned),
+            },
+            Self::StartElement { name, attributes, namespace } => XmlEvent::StartElement {
+                name: name.to_owned(),
+                attributes: attributes.iter().map(|a| a.to_owned()).collect(),
+                namespace: namespace.clone(),
+            },
+            Self::EndElement { name } => XmlEvent::EndElement { name: name.to_owned() },
+            Self::CData(data) => XmlEvent::CData(data.to_owned()),
+            Self::Comment(data) => XmlEvent::Comment(data.to_owned()),
+            Self::Characters(data) => XmlEvent::Characters(data.to_owned()),
+            Self::Whitespace(data) => XmlEvent::Whitespace(data.to_owned()),
+            Self::Doctype { syntax } => XmlEvent::Doctype { syntax: syntax.to_owned() },
+        }
     }
 }

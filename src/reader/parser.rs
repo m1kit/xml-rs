@@ -455,6 +455,15 @@ impl PullParser {
         Ok(self.event_buf.take_owned_event().expect("next_event populates event_buf on Ok"))
     }
 
+    /// Reads the next event into `out`, reusing its internal storage to avoid
+    /// per-event heap allocations.
+    pub fn next_into<R: Read>(&mut self, r: &mut R, out: &mut EventBuf) -> EventResult {
+        std::mem::swap(&mut self.event_buf, out);
+        let res = self.next_event(r);
+        std::mem::swap(&mut self.event_buf, out);
+        res
+    }
+
     /// Reads the next event into `self.event_buf`, reusing its internal storage
     /// to avoid per-event heap allocations.
     fn next_event<R: Read>(&mut self, r: &mut R) -> EventResult {
@@ -1284,6 +1293,210 @@ mod tests {
     }
 
     #[test]
+    fn next_into_matches_next_all_event_types() {
+        use crate::reader::{EventBuf, EventReader, XmlEventRef};
+        use std::io::Cursor;
+
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>"#,
+            r#"<!DOCTYPE root [<!ENTITY greet "hi"><!ATTLIST item def CDATA "dval"><!ATTLIST p:child pdef CDATA "pdval">]>"#,
+            r#"<?pi-only?>"#,
+            r#"<?pi-data   hello ?>"#,
+            r#"<!-- a comment -->"#,
+            r#"<root xmlns="urn:default" xmlns:p="urn:p" a="1" p:b="&greet;&amp;&lt;2&gt;">"#,
+            r#"  text &greet; <![CDATA[raw <cdata>]]>"#,
+            "  \t trimmed \n ",
+            r#"  <empty k="v"/>"#,
+            r#"  <item/>"#,
+            r#"  <p:child p:x="10" y="20">inner</p:child>"#,
+            r#"</root>"#,
+        );
+
+        for trim_whitespace in [false, true] {
+            let make_cfg = || {
+                ParserConfig::new()
+                    .ignore_comments(false)
+                    .trim_whitespace(trim_whitespace)
+            };
+            let mut r_owned = EventReader::new_with_config(Cursor::new(xml.as_bytes()), make_cfg());
+            let mut r_ref = EventReader::new_with_config(Cursor::new(xml.as_bytes()), make_cfg());
+            let mut buf = EventBuf::new();
+            let mut saw_nonempty_ns = false;
+            let mut saw_prefixed_default_attr = false;
+            let mut saw_trimmed_chars = false;
+            let mut cleared_ns_after_start = false;
+
+            loop {
+                let owned = r_owned.next().unwrap();
+                let borrowed = {
+                    let ev = r_ref.next_into(&mut buf).unwrap();
+                    match ev {
+                        XmlEventRef::StartElement { name, attributes, namespace } => {
+                            if name.local_name == "root" {
+                                assert_eq!(namespace.get("p"), Some("urn:p"));
+                                saw_nonempty_ns = true;
+                            }
+                            if name.prefix == Some("p") && name.local_name == "child" {
+                                assert!(attributes.iter().any(|a| a.name.local_name == "pdef" && a.value == "pdval"));
+                                saw_prefixed_default_attr = true;
+                            }
+                        },
+                        XmlEventRef::Characters(s) if trim_whitespace && s == "trimmed" => {
+                            saw_trimmed_chars = true;
+                        },
+                        _ => {},
+                    }
+                    let is_start = matches!(ev, XmlEventRef::StartElement { .. });
+                    let owned_copy = ev.to_owned();
+                    if !is_start && saw_nonempty_ns {
+                        assert!(buf.namespace.is_empty());
+                        cleared_ns_after_start = true;
+                    }
+                    owned_copy
+                };
+                assert_eq!(owned, borrowed);
+                assert_eq!(r_owned.declared_namespaces(), r_ref.declared_namespaces());
+                if matches!(owned, XmlEvent::EndDocument) {
+                    // Calling again after EndDocument returns EndDocument consistently.
+                    assert_eq!(r_owned.next().unwrap(), XmlEvent::EndDocument);
+                    assert_eq!(r_ref.next_into(&mut buf).unwrap().to_owned(), XmlEvent::EndDocument);
+                    break;
+                }
+            }
+            assert!(saw_nonempty_ns);
+            assert!(cleared_ns_after_start);
+            assert!(saw_prefixed_default_attr);
+            assert_eq!(saw_trimmed_chars, trim_whitespace);
+        }
+    }
+
+    #[test]
+    fn next_into_standalone_pi_before_root() {
+        use crate::reader::{EventBuf, EventReader};
+        use std::io::Cursor;
+
+        let xml = r#"<?pi-only?><a/>"#;
+        let mut r_owned = EventReader::new(Cursor::new(xml.as_bytes()));
+        let mut r_ref = EventReader::new(Cursor::new(xml.as_bytes()));
+        let mut buf = EventBuf::new();
+        let mut events = Vec::new();
+
+        loop {
+            let owned = r_owned.next().unwrap();
+            let borrowed = r_ref.next_into(&mut buf).unwrap().to_owned();
+            assert_eq!(owned, borrowed);
+            let done = matches!(owned, XmlEvent::EndDocument);
+            events.push(owned);
+            if done {
+                break;
+            }
+        }
+
+        assert!(matches!(events[0], XmlEvent::StartDocument { .. }));
+        assert_eq!(
+            events[1],
+            XmlEvent::ProcessingInstruction { name: "pi-only".into(), data: None }
+        );
+        assert!(matches!(events[2], XmlEvent::StartElement { ref name, .. } if name.local_name == "a"));
+        assert!(matches!(events[3], XmlEvent::EndElement { ref name } if name.local_name == "a"));
+        assert_eq!(events[4], XmlEvent::EndDocument);
+    }
+
+    #[test]
+    fn next_into_fatal_error_repeatability() {
+        use crate::reader::{EventBuf, EventReader};
+        use std::io::Cursor;
+
+        let xml = r#"<root><child></root>"#;
+        let mut r_owned = EventReader::new(Cursor::new(xml.as_bytes()));
+        let mut r_ref = EventReader::new(Cursor::new(xml.as_bytes()));
+        let mut buf = EventBuf::new();
+
+        // StartDocument, StartElement(root), StartElement(child)
+        for _ in 0..3 {
+            let owned = r_owned.next().unwrap();
+            let borrowed = r_ref.next_into(&mut buf).unwrap().to_owned();
+            assert_eq!(owned, borrowed);
+            assert!(buf.as_event().is_some());
+        }
+
+        let err_owned_1 = r_owned.next().unwrap_err();
+        let err_ref_1 = r_ref.next_into(&mut buf).unwrap_err();
+        assert_eq!(err_owned_1, err_ref_1);
+        assert!(buf.as_event().is_none());
+
+        // Subsequent calls repeat the same fatal FinalResult::Err and leave buf empty.
+        let err_owned_2 = r_owned.next().unwrap_err();
+        let err_ref_2 = r_ref.next_into(&mut buf).unwrap_err();
+        assert_eq!(err_ref_1, err_ref_2);
+        assert_eq!(err_owned_1, err_owned_2);
+        assert!(buf.as_event().is_none());
+    }
+
+    #[test]
+    fn next_into_chunked_resumable_and_trimming() {
+        use crate::reader::error::{ErrorKind, SyntaxError};
+        use crate::reader::{EventBuf, EventReader, XmlEventRef};
+        use std::io::Cursor;
+
+        let big_val = "x".repeat(100_000);
+        let xml = format!(r#"<root xmlns="urn:r"><a big="{big_val}"/><b k="1">ok</b></root>"#);
+
+        let cfg = ParserConfig::new()
+            .ignore_end_of_stream(true);
+        let mut reader = EventReader::new_with_config(Cursor::new(Vec::<u8>::new()), cfg);
+        let mut buf = EventBuf::new();
+        let mut saw_big = false;
+        let mut saw_b = false;
+        let mut saw_end = false;
+
+        // Feed small chunks so reads stop mid-tag, mid-attribute, and mid-closing-tag.
+        for chunk in xml.as_bytes().chunks(7) {
+            reader.source_mut().get_mut().extend_from_slice(chunk);
+            loop {
+                match reader.next_into(&mut buf) {
+                    Ok(XmlEventRef::StartElement { name, attributes, .. }) => {
+                        if name.local_name == "a" {
+                            let attr = attributes.iter().next().unwrap();
+                            assert_eq!(attr.value, big_val);
+                            saw_big = true;
+                        } else if name.local_name == "b" {
+                            let attr = attributes.iter().next().unwrap();
+                            assert_eq!(attr.name.local_name, "k");
+                            assert_eq!(attr.value, "1");
+                            saw_b = true;
+                        }
+                    },
+                    Ok(XmlEventRef::EndDocument) => {
+                        saw_end = true;
+                        break;
+                    },
+                    Ok(_) => {},
+                    Err(e) => {
+                        assert!(buf.as_event().is_none());
+                        let is_resumable_eof = matches!(e.kind(), ErrorKind::UnexpectedEof)
+                            || matches!(
+                                e.kind(),
+                                ErrorKind::Syntax(msg)
+                                    if *msg == SyntaxError::NoRootElement.to_cow()
+                                        || *msg == SyntaxError::UnexpectedEof.to_cow()
+                                        || *msg == SyntaxError::UnbalancedRootElement.to_cow()
+                            );
+                        assert!(is_resumable_eof, "unexpected non-EOF error during chunked parse: {e:?}");
+                        break;
+                    },
+                }
+                if saw_b {
+                    assert!(buf.text.capacity() <= crate::reader::events::MAX_RETAINED_TEXT_CAPACITY);
+                }
+            }
+        }
+        assert!(saw_big);
+        assert!(saw_b);
+        assert!(saw_end);
+    }
+
+    #[test]
     fn take_owned_event_moves_large_text_and_clears_buffer() {
         use crate::reader::events::{MAX_RETAINED_ATTRS_CAPACITY, MAX_RETAINED_TEXT_CAPACITY};
         use std::io::Cursor;
@@ -1343,5 +1556,110 @@ mod tests {
         assert!(matches!(parser.next(&mut cursor).unwrap(), XmlEvent::EndElement { .. }));
         assert!(matches!(parser.next(&mut cursor).unwrap(), XmlEvent::EndElement { .. }));
         assert_eq!(parser.next(&mut cursor).unwrap(), XmlEvent::EndDocument);
+    }
+
+    #[test]
+    fn parser_shrinks_est_buf_and_ref_data_after_spike() {
+        use crate::reader::events::{EventBuf, MAX_RETAINED_TEXT_CAPACITY};
+        use crate::reader::XmlEventRef;
+        use std::io::Cursor;
+
+        // Build a deep subtree inside <root> whose element stack exceeds 64 KiB,
+        // unwind back to <root> (depth == 1) to test emit_end_element shrinking,
+        // then test a huge self-closing element inside <root> (pending_end_element path),
+        // and finally an oversized entity reference name (clear_ref_data path).
+        let long_ns = format!("urn:{}", "n".repeat(1024));
+        let mut xml = format!(r#"<root xmlns:p="{long_ns}">"#);
+        for _ in 0..80 {
+            xml.push_str("<p:nested>");
+        }
+        xml.push_str("<p:leaf/>");
+        for _ in 0..80 {
+            xml.push_str("</p:nested>");
+        }
+        let big_self_closing = format!("s{}", "x".repeat(70_000));
+        let big_entity = "e".repeat(80_000);
+        xml.push_str(&format!("<after><{big_self_closing}/>&{big_entity};</after></root>"));
+
+        let cfg = ParserConfig::new()
+            .replace_unknown_entity_references(true);
+        let mut cursor = Cursor::new(xml.as_bytes());
+        let mut parser = PullParser::new(cfg);
+        let mut buf = EventBuf::new();
+
+        let mut saw_peak = false;
+        let mut saw_shrunk_inside_root = false;
+        let mut saw_self_closing_peak = false;
+        let mut saw_self_closing_shrunk = false;
+        let mut saw_after_chars = false;
+        loop {
+            parser.next_into(&mut cursor, &mut buf).unwrap();
+            if parser.est_buf.capacity() > MAX_RETAINED_TEXT_CAPACITY {
+                saw_peak = true;
+            }
+            match buf.as_event().unwrap() {
+                XmlEventRef::StartElement { name, .. } if name.local_name == "after" => {
+                    assert!(parser.depth() >= 1);
+                    assert!(parser.est_buf.capacity() <= MAX_RETAINED_TEXT_CAPACITY);
+                    saw_shrunk_inside_root = true;
+                },
+                XmlEventRef::StartElement { name, .. } if name.local_name == big_self_closing => {
+                    assert!(parser.est_buf.capacity() > MAX_RETAINED_TEXT_CAPACITY);
+                    saw_self_closing_peak = true;
+                },
+                XmlEventRef::EndElement { name } if name.local_name == big_self_closing => {
+                    assert!(parser.depth() >= 1);
+                    assert!(parser.est_buf.capacity() <= MAX_RETAINED_TEXT_CAPACITY);
+                    saw_self_closing_shrunk = true;
+                },
+                XmlEventRef::Characters(s) => {
+                    assert_eq!(s, "\u{fffd}");
+                    assert!(parser.data.ref_data.is_empty());
+                    assert!(parser.data.ref_data.capacity() <= MAX_RETAINED_TEXT_CAPACITY);
+                    saw_after_chars = true;
+                },
+                XmlEventRef::EndDocument => break,
+                _ => {},
+            }
+        }
+        assert!(saw_peak);
+        assert!(saw_shrunk_inside_root);
+        assert!(saw_self_closing_peak);
+        assert!(saw_self_closing_shrunk);
+        assert!(saw_after_chars);
+    }
+
+    #[test]
+    fn event_ref_traits_eq_debug_and_double_ended_iter() {
+        use crate::reader::{EventBuf, EventReader, XmlEventRef};
+        use std::io::Cursor;
+
+        // First element has an xmlns attribute stripped before regular attributes,
+        // giving different internal buffer layout than the second element.
+        let mut r1 = EventReader::new(Cursor::new(r#"<a x="1" y="2"/>"#.as_bytes()));
+        let mut r2 = EventReader::new(Cursor::new(r#"<a xmlns:unused="urn:u" x="1" y="2"/>"#.as_bytes()));
+        let mut b1 = EventBuf::new();
+        let mut b2 = EventBuf::new();
+
+        // StartDocument
+        assert_eq!(r1.next_into(&mut b1).unwrap(), r2.next_into(&mut b2).unwrap());
+
+        let ev1 = r1.next_into(&mut b1).unwrap();
+        let ev2 = r2.next_into(&mut b2).unwrap();
+        match (ev1, ev2) {
+            (
+                XmlEventRef::StartElement { attributes: a1, .. },
+                XmlEventRef::StartElement { attributes: a2, .. },
+            ) => {
+                assert_eq!(a1, a2);
+                let fwd: Vec<_> = (&a1).into_iter().map(|a| (a.name.local_name, a.value)).collect();
+                let rev: Vec<_> = a1.iter().rev().map(|a| (a.name.local_name, a.value)).collect();
+                assert_eq!(fwd, [("x", "1"), ("y", "2")]);
+                assert_eq!(rev, [("y", "2"), ("x", "1")]);
+                let dbg = format!("{a1:?}");
+                assert!(dbg.contains("\"x\"") && dbg.contains("\"2\""), "unexpected Debug: {dbg}");
+            },
+            other => panic!("unexpected events: {other:?}"),
+        }
     }
 }
